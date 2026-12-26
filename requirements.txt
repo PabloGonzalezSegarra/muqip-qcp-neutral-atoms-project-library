@@ -1,4 +1,4 @@
-# Tested with Python 3.12 (Google Colab default)
+# Tested with Python 3.13 (same version as Google Colab)
 mqt.qmap==3.11.0
 mqt.bench==2.3.0
 mqt.core==3.11.0
