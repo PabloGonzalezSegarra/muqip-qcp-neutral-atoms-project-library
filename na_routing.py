@@ -139,7 +139,9 @@ def circuit(name, n, seed=None):
 def n_multiqubit(name, n, seed=None):
     """Number of gates acting on 3 or more qubits in the circuit given to QMAP (native C^kZ)."""
     qc = circuit(name, n, seed)
-    return sum(1 for i in qc.decompose().data if i.operation.num_qubits >= 3) if name == "Grover (native)" else 0
+    if name != "Grover (native)":
+        return 0
+    return sum(1 for i in qc.decompose().data if i.operation.num_qubits >= 3 and i.operation.name != "barrier")
 
 
 BUDGET = ["Circuit entangling gates", "Single-qubit gates", "Routing gates (SWAP/BRIDGE)",
@@ -186,15 +188,17 @@ def run(name, n, strategy, seed=None, max_bridge=None, budget=False, **arch_kw):
             aod = mapper.get_mapped_qc_aod_qasm() if budget else None
         except RuntimeError:  # e.g. a multi-qubit gate larger than the interaction radius allows
             return {**row, "ESP": np.nan}
-    cz_in = qc.count_ops().get("cz", 0)
+    if name == "Grover (native)":  # its two-qubit gates become CZ inside QMAP
+        cz_in = sum(1 for i in qc.decompose().data if i.operation.num_qubits == 2 and i.operation.name != "barrier")
+    else:
+        cz_in = qc.count_ops().get("cz", 0)
     out = {**row, "SWAPs": stats["nSwaps"], "BRIDGEs": stats["nBridges"],
            "Moves": stats["nMoves"] + stats["nPassBy"], "AOD pick-ups": res["nAodActivate"],
            "Added CZ": res["nCZs"] - cz_in, "Multi-qubit gates": n_multiqubit(name, n, seed),
            "Entangling gates": res["nCZs"] + n_multiqubit(name, n, seed), "Time [µs]": res["totalExecutionTime"],
            "Gate fidelity": res["totalGateFidelities"],
            "Decoherence factor": res["totalFidelities"] / res["totalGateFidelities"],
-           "ESP": res["totalFidelities"], "Compile [ms]": 1e3 * cpu,
-           "Mixed routing": float(stats["nSwaps"] + stats["nBridges"] > 0 and stats["nMoves"] + stats["nPassBy"] > 0)}
+           "ESP": res["totalFidelities"], "Compile [ms]": 1e3 * cpu}
     if budget:
         out.update(error_budget(aod, cz_in, res, arch))
     return out
@@ -215,7 +219,7 @@ def sweep(cases, strategies=tuple(STRATEGIES), budget=False, **grid):
 
 QAOA_GRAPHS = range(5)  # QAOA is generated on random graphs: every experiment uses these 5 graph seeds
 METRICS = ["SWAPs", "BRIDGEs", "Moves", "AOD pick-ups", "Added CZ", "Multi-qubit gates", "Entangling gates",
-           "Time [µs]", "Gate fidelity", "Decoherence factor", "ESP", "Compile [ms]", "Mixed routing", *BUDGET]
+           "Time [µs]", "Gate fidelity", "Decoherence factor", "ESP", "Compile [ms]", *BUDGET]
 
 
 def cases(names, sizes):
@@ -263,12 +267,10 @@ def _radius(ax, x, y, r=1.28):
 def draw_routing_primitives():
     """SWAP vs BRIDGE vs MOVE on the same 3 x 2 trap grid (style of the TFM routing figure).
     q_A and q_B lie outside each other's interaction radius; each primitive solves it differently."""
-    fig, axes = plt.subplots(1, 3, figsize=(10.2, 3.5))
+    fig, axes = plt.subplots(1, 3, figsize=(10.2, 3.1))
     titles = ["(a) SWAP", "(b) BRIDGE", "(c) Atom transport (MOVE)"]
-    costs = ["3 CZ per SWAP · layout changes", "4 CZ · nothing moves", "no gates · time only"]
-    notes = ["$q_A$ is swapped into the\nradius of $q_B$", "$q_M$ lies in both radii:\nit relays the interaction",
-             "$q_A$ is dropped inside\nthe radius of $q_B$"]
-    for ax, t, c, note in zip(axes, titles, costs, notes):
+    costs = ["3 CZ per SWAP, layout changes", "4 CZ, nothing moves", "no gates, only time"]
+    for ax, t, c in zip(axes, titles, costs):
         for x in range(3):  # trap grid, nearest-neighbour edges
             ax.plot([x, x], [0, 1], color=LIGHT, lw=1.2, zorder=1)
         for y in (0, 1):
@@ -277,13 +279,12 @@ def draw_routing_primitives():
             _site(ax, x, 1)
         for x, lab in [(0, "$q_A$"), (1, "$q_M$"), (2, "$q_B$")]:
             _site(ax, x, 0, "qubit", lab)
-        _radius(ax, 2, 0)
         ax.text(1, -1.42, t, ha="center", va="top", color=INK, fontsize=10.5)
         ax.text(1, -1.72, c, ha="center", va="top", color=ACCENT, fontsize=9.5)
-        ax.text(1, 1.62, note, ha="center", va="bottom", color=INK2, fontsize=8.5)
-        ax.set(xlim=(-1.35, 3.35), ylim=(-2.0, 2.15), aspect="equal")
+        ax.set(xlim=(-1.35, 3.35), ylim=(-2.0, 1.4), aspect="equal")
         ax.axis("off")
-    _radius(axes[1], 0, 0)  # BRIDGE: both radii overlap only around q_M
+    for x in (0, 2):  # BRIDGE: both radii overlap only around q_M
+        _radius(axes[1], x, 0)
     # (a) SWAP q_A <-> q_M, then q_A is next to q_B
     axes[0].plot(0.5, 0, marker="x", ms=10, mew=2.2, color=ACCENT, zorder=5)
     axes[0].add_patch(FancyArrowPatch((0.15, 0.28), (0.85, 0.28), arrowstyle="<|-|>", mutation_scale=9,
@@ -383,7 +384,8 @@ def plot_error_budget(df):
     a1.set(yticks=ticks, yticklabels=labels, xlim=(0, 1), xlabel="Probability")
     a1.invert_yaxis()
     _hbar_group_labels(a1, [f"{c}\n({int(df[df.circuit == c].n.iloc[0])} qubits)" for c in circuits], centers, -0.13)
-    a2.set(xscale="log", xlabel="Execution time [µs]")
+    a2.set(xscale="log", xlabel="Execution time [µs]", xlim=(10, None))
+    a2.xaxis.set_minor_formatter(plt.NullFormatter())
     for ax in (a1, a2):
         ax.grid(axis="y", visible=False)
         ax.tick_params(axis="y", length=0)
@@ -533,7 +535,7 @@ def plot_coherence(e3):
         ax.axvline(BASE_ARCH["parameters"]["decoherenceTimes"]["t2"] / 1e6, color=GREY, ls=":", lw=1)
         t2_base = BASE_ARCH["parameters"]["decoherenceTimes"]["t2"]
         t = d[d.t2 == d.t2.iloc[np.argmin(abs(np.log(d.t2 / t2_base)))]].set_index("strategy")["Time [µs]"]
-        ax.text(0.97, 0.05, f"run time  SWAP {t['SWAP']:.0f} µs · MOVE {t['MOVE']:.0f} µs",
+        ax.text(0.97, 0.05, f"run time  SWAP {t['SWAP']:.0f} µs, MOVE {t['MOVE']:.0f} µs",
                 transform=ax.transAxes, ha="right", fontsize=8.5, color=INK2)
         ax.set(xscale="log", title=f"{c} (8 qubits)", xlabel="$T_2$ [s]", ylim=(0, 0.75))
     axes[0].set_ylabel("ESP"); axes[0].legend(loc="upper left")
@@ -607,48 +609,6 @@ def plot_bridge(e5):
     return fig
 
 
-def _hybrid_rel(e2, e2_hyb):
-    pure = e2[e2.n == 8].pivot_table(index=["circuit", "f_cz", "f_pick"], columns="strategy", values="ESP")
-    hyb = e2_hyb.set_index(["circuit", "f_cz", "f_pick"])
-    rel = hyb["ESP"] / pure[["SWAP", "MOVE"]].max(axis=1)
-    mixes = hyb["Mixed routing"]  # fraction of graphs whose Hybrid solution uses both SWAP/BRIDGE and moves
-    return rel.rename("rel"), mixes.rename("mixes")
-
-
-def plot_hybrid_quality(e2, e2_hyb):
-    rel, _ = _hybrid_rel(e2, e2_hyb)
-    cmap = LinearSegmentedColormap.from_list("hyb", [PURPLE, "#D9CDE6", "#FFFFFF"])
-    fig, axes = plt.subplots(1, 2, figsize=(8.6, 3.5), sharey=True)
-    for ax, c in zip(axes, ["QFT", "QAOA"]):
-        r = rel.xs(c).unstack("f_pick")
-        X, Y = np.meshgrid(1 - r.columns.values, 1 - r.index.values)
-        m = ax.pcolormesh(X, Y, r.values, cmap=cmap, vmin=0.6, vmax=1.0, shading="nearest")
-        Xb, Yb, R = _ratio_grid(e2, c, 8)
-        ax.contour(Xb, Yb, R, levels=[0], colors=INK, linewidths=1.2, linestyles=":")
-        _baseline_star(ax)
-        ax.set(xscale="log", yscale="log", title=f"{c} (8 qubits)", xlabel="Pick-up / drop infidelity  $1-F$")
-        ax.grid(False)
-    axes[0].set_ylabel("CZ infidelity  $1-F$")
-    cb = fig.colorbar(m, ax=axes, shrink=0.9, pad=0.02)
-    cb.set_label("ESP Hybrid / best pure strategy"); cb.outline.set_visible(False)
-    axes[1].legend(handles=[Line2D([], [], color=INK, ls=":", label="SWAP/MOVE break-even")],
-                   loc="lower left", fontsize=8)
-    return fig
-
-
-def hybrid_table(e2, e2_hyb):
-    rel, mixes = _hybrid_rel(e2, e2_hyb)
-    t = pd.concat([rel, mixes], axis=1).groupby(level="circuit").agg(
-        **{"Within 1 % of best": ("rel", lambda r: (r >= 0.99).mean()),
-           "Better than both": ("rel", lambda r: (r > 1.001).mean()),
-           "Median Hybrid / best": ("rel", "median"),
-           "Worst Hybrid / best": ("rel", "min"),
-           "Mixes SWAP and MOVE": ("mixes", "mean")})
-    return t.style.format({"Within 1 % of best": "{:.0%}", "Better than both": "{:.0%}",
-                           "Median Hybrid / best": "{:.3f}", "Worst Hybrid / best": "{:.2f}",
-                           "Mixes SWAP and MOVE": "{:.0%}"})
-
-
 MQ_SHADES = {3: TEAL, 4: PURPLE, 5: ACCENT}  # one palette hue per Grover size (CVD-safe trio)
 
 
@@ -707,105 +667,6 @@ def multiqubit_table(sizes, fid):
     return t.style.format({"Native CᵏZ gates": "{:.0f}", "CZ (native)": "{:.0f}", "CZ (decomposed)": "{:.0f}",
                            "ESP native": "{:.2f}", "ESP decomposed": "{:.2f}", "Break-even F(CᵏZ)": "{:.3f}"}
                           ).hide(axis="index")
-
-
-# ----------------------------------------------------------------------------------------------
-# Mapped layout: where the atoms start and which routing operations the compiler inserts
-# ----------------------------------------------------------------------------------------------
-_LOC = re.compile(r"(q|anc)\[(\d+)\]")
-
-
-def mapped_routing(name, n, strategy, seed=None):
-    """Compile one case and return the initial atom sites and the routing operations (on trap indices)."""
-    qc = circuit(name, n, seed)
-    params = MapperParameters()
-    params.gate_weight, params.shuttling_weight = STRATEGIES[strategy]
-    with quiet():
-        mapper = HybridNAMapper(make_arch(qc.num_qubits), params)
-        mapper.map(load(qc), initial_mapping=InitialCircuitMapping.identity)
-        qasm = mapper.get_mapped_qc_qasm()  # before scheduling: still contains swap / bridge / move
-        init = mapper.get_init_hw_pos()     # atom -> trap index (identity: logical qubit i = atom i)
-        stats, res = mapper.get_stats(), mapper.schedule()
-    ops = []
-    for line in qasm.splitlines():
-        kind = line.split(" ")[0]
-        if kind in ("swap", "bridge", "move"):
-            ops.append((kind, [(reg, int(i)) for reg, i in _LOC.findall(line)]))
-    return dict(init=init, ops=ops, stats=stats, esp=res["totalFidelities"])
-
-
-def _xy(loc, ncols):
-    """Trap index -> drawing coordinates (row 0 on top); AOD offset positions drawn next to their trap."""
-    reg, i = loc
-    x, y = i % ncols, -(i // ncols)
-    return (x + 0.32, y - 0.32) if reg == "anc" else (x, y)
-
-
-def plot_mapped_routing(cases=(("QFT", 8), ("QAOA", 8, 0))):
-    """Initial placement and routing operations on the trap grid, SWAP vs MOVE strategy."""
-    ncols = BASE_ARCH["properties"]["nColumns"]
-    fig, axes = plt.subplots(len(cases), 2, figsize=(10.2, 2.3 * len(cases)))
-    axes = np.atleast_2d(axes)
-    for r, case in enumerate(cases):
-        name, n, seed = (*case, None)[:3]
-        for k, strategy in enumerate(("SWAP", "MOVE")):
-            ax, m = axes[r, k], mapped_routing(name, n, strategy, seed)
-            used = set(m["init"].values()) | {i for _, locs in m["ops"] for _, i in locs}
-            nrows = max(used) // ncols + 1
-            for i in range(nrows * ncols):
-                _site(ax, *_xy(("q", i), ncols))
-            if strategy == "SWAP":
-                pairs = Counter(tuple(sorted(i for _, i in locs)) for kind, locs in m["ops"] if kind == "swap")
-                for (a, b), cnt in pairs.items():
-                    (xa, ya), (xb, yb) = _xy(("q", a), ncols), _xy(("q", b), ncols)
-                    ax.plot([xa, xb], [ya, yb], color=BLUE, lw=1.2 + 1.1 * cnt, alpha=0.85, solid_capstyle="round", zorder=2)
-                    ax.text((xa + xb) / 2, (ya + yb) / 2, str(cnt), ha="center", va="center", fontsize=7.5, color=BLUE,
-                            bbox=dict(boxstyle="circle,pad=0.15", fc="white", ec=BLUE, lw=0.8), zorder=6)
-                for kind, locs in m["ops"]:
-                    if kind == "bridge":
-                        pts = np.array([_xy(l, ncols) for l in locs])
-                        ax.plot(pts[:, 0], pts[:, 1] + 0.12, color=BLUE, lw=1.2, ls=(0, (2, 1.5)), zorder=2)
-                st = m["stats"]
-                label = f"{int(st['nSwaps'])} SWAPs + {int(st['nBridges'])} BRIDGEs"
-            else:
-                moves = Counter(tuple(locs) for kind, locs in m["ops"] if kind == "move")
-                drawn = set()
-                for (a, b), cnt in moves.items():
-                    if (a, b) in drawn:
-                        continue
-                    back = moves.get((b, a), 0)
-                    pass_by = back > 0 and "anc" in (a[0], b[0])  # out to an AOD position and back
-                    drawn |= {(a, b), (b, a)} if pass_by else {(a, b)}
-                    (xa, ya), (xb, yb) = _xy(a, ncols), _xy(b, ncols)
-                    ax.add_patch(FancyArrowPatch((xa, ya), (xb, yb), arrowstyle="<|-|>" if pass_by else "-|>",
-                                                 mutation_scale=9, color=ACCENT, lw=1.3, shrinkA=7, shrinkB=3 if pass_by else 7,
-                                                 connectionstyle="arc3,rad=0.12", zorder=4))
-                    if "anc" in (a[0], b[0]):
-                        ax.plot(*_xy(a if a[0] == "anc" else b, ncols), "o", ms=3.5, color=ACCENT, zorder=5)
-                    n_label = min(cnt, back) if pass_by else cnt
-                    if n_label > 1:
-                        ax.text((xa + xb) / 2, (ya + yb) / 2, str(n_label), ha="center", va="center", fontsize=7.5,
-                                color=ACCENT, bbox=dict(boxstyle="circle,pad=0.15", fc="white", ec=ACCENT, lw=0.8), zorder=6)
-                st = m["stats"]
-                label = f"{int(st['nMoves'] + st['nPassBy'])} moves ({int(st['nPassBy'])} pass-by)"
-            for atom, site in m["init"].items():
-                _site(ax, *_xy(("q", site), ncols), "qubit", f"$q_{{{atom}}}$")
-            graph = f", graph {seed}" if seed is not None else ""
-            ax.set_title(f"{name} ({n} qubits{graph}) · {strategy}", fontsize=10)
-            ax.text(0.5, -0.02, f"{label} · ESP {m['esp']:.2f}", transform=ax.transAxes, ha="center", va="top",
-                    fontsize=9, color=COLORS[strategy])
-            ax.set(xlim=(-0.6, ncols - 0.4), ylim=(-(nrows - 1) - 0.65, 0.5), aspect="equal")
-            ax.axis("off")
-    handles = [Line2D([], [], ls="", marker="o", ms=9, mfc="#E3F1EE", mec=TEAL, label="atom (initial site)"),
-               Line2D([], [], ls="", marker="o", ms=6, mfc="white", mec=GREY, label="empty trap"),
-               Line2D([], [], color=BLUE, lw=3, label="SWAP (number on the edge)"),
-               Line2D([], [], color=BLUE, lw=1.2, ls=(0, (2, 1.5)), label="BRIDGE"),
-               Line2D([], [], color=ACCENT, lw=1.3, marker=">", ms=5, label="move (double arrow: pass-by)"),
-               Line2D([], [], ls="", marker="o", ms=4, color=ACCENT, label="AOD position between traps")]
-    fig.legend(handles=handles, loc="lower center", ncol=6, fontsize=8.5, bbox_to_anchor=(0.5, -0.01),
-               handletextpad=0.4, columnspacing=1.0)
-    fig.subplots_adjust(left=0.02, right=0.98, top=0.95, bottom=0.08, hspace=0.35, wspace=0.05)
-    return fig
 
 
 NATIVE_CZ_CMAP = LinearSegmentedColormap.from_list("native_cz", [PURPLE, "#EFEFEF", TEAL])
